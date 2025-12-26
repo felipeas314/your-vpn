@@ -1,0 +1,47 @@
+# Configuração do servidor OpenVPN
+# Otimizado para gaming (baixa latência) - Configuração ECDSA
+
+port {{ vpn_port }}
+proto {{ vpn_protocol }}
+explicit-exit-notify 1
+dev tun
+
+# Certificados ECDSA
+ca ca.crt
+cert server.crt
+key server.key
+dh none
+tls-crypt ta.key
+
+# Rede
+server {{ vpn_network }} 255.255.255.0
+ifconfig-pool-persist ipp.txt
+
+# Roteamento - todo tráfego pela VPN
+push "redirect-gateway def1 bypass-dhcp"
+
+# DNS
+{% for dns in vpn_dns %}
+push "dhcp-option DNS {{ dns }}"
+{% endfor %}
+
+# Manter conexões ativas
+keepalive 10 120
+
+# Segurança - Configuração leve como a outra VPN
+cipher AES-128-GCM
+auth SHA256
+tls-server
+tls-version-min 1.2
+tls-cipher TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256
+
+user nobody
+group nogroup
+persist-key
+persist-tun
+
+# Logs
+status /var/log/openvpn-status.log
+log-append /var/log/openvpn.log
+verb 3
+mute 20

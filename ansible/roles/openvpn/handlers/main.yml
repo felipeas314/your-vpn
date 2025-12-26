@@ -1,0 +1,9 @@
+---
+- name: Restart OpenVPN
+  systemd:
+    name: openvpn@server
+    state: restarted
+
+- name: Save iptables
+  shell: |
+    iptables-save > /etc/iptables/rules.v4

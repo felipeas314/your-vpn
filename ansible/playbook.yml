@@ -1,0 +1,11 @@
+---
+- name: Instalar e configurar OpenVPN
+  hosts: vpn_servers
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - group_vars/all.yml
+
+  roles:
+    - openvpn

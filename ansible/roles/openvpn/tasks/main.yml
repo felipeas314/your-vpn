@@ -1,0 +1,146 @@
+---
+- name: Atualizar cache do apt
+  apt:
+    update_cache: yes
+    cache_valid_time: 3600
+
+- name: Instalar pacotes necessários
+  apt:
+    name:
+      - openvpn
+      - easy-rsa
+      - iptables-persistent
+      - net-tools
+    state: present
+
+- name: Criar diretório easy-rsa
+  file:
+    path: /etc/openvpn/easy-rsa
+    state: directory
+    mode: "0700"
+
+- name: Copiar easy-rsa para diretório OpenVPN
+  shell: |
+    cp -r /usr/share/easy-rsa/* /etc/openvpn/easy-rsa/
+  args:
+    creates: /etc/openvpn/easy-rsa/easyrsa
+
+- name: Criar arquivo vars do easy-rsa
+  template:
+    src: easy-rsa-vars.j2
+    dest: /etc/openvpn/easy-rsa/vars
+    mode: "0600"
+
+- name: Inicializar PKI
+  shell: |
+    cd /etc/openvpn/easy-rsa
+    ./easyrsa init-pki
+  args:
+    creates: /etc/openvpn/easy-rsa/pki
+
+- name: Criar CA (ECDSA)
+  shell: |
+    cd /etc/openvpn/easy-rsa
+    export EASYRSA_BATCH=1
+    export EASYRSA_REQ_CN="VPN-CA"
+    ./easyrsa --batch build-ca nopass
+  args:
+    creates: /etc/openvpn/easy-rsa/pki/ca.crt
+
+- name: Gerar certificado do servidor (ECDSA)
+  shell: |
+    cd /etc/openvpn/easy-rsa
+    export EASYRSA_BATCH=1
+    ./easyrsa --batch gen-req server nopass
+    ./easyrsa --batch sign-req server server
+  args:
+    creates: /etc/openvpn/easy-rsa/pki/issued/server.crt
+
+# ECDSA não precisa de DH, usa tls-crypt em vez disso
+- name: Gerar chave TLS-Crypt
+  shell: |
+    openvpn --genkey secret /etc/openvpn/ta.key
+  args:
+    creates: /etc/openvpn/ta.key
+
+- name: Copiar certificados para diretório OpenVPN
+  copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    remote_src: yes
+    mode: "0600"
+  loop:
+    - { src: "/etc/openvpn/easy-rsa/pki/ca.crt", dest: "/etc/openvpn/ca.crt" }
+    - { src: "/etc/openvpn/easy-rsa/pki/issued/server.crt", dest: "/etc/openvpn/server.crt" }
+    - { src: "/etc/openvpn/easy-rsa/pki/private/server.key", dest: "/etc/openvpn/server.key" }
+
+- name: Criar configuração do servidor OpenVPN
+  template:
+    src: server.conf.j2
+    dest: /etc/openvpn/server.conf
+    mode: "0600"
+  notify: Restart OpenVPN
+
+- name: Habilitar IP forwarding
+  sysctl:
+    name: net.ipv4.ip_forward
+    value: "1"
+    sysctl_set: yes
+    state: present
+    reload: yes
+
+- name: Configurar iptables NAT
+  iptables:
+    table: nat
+    chain: POSTROUTING
+    source: "{{ vpn_network }}/24"
+    out_interface: "{{ ansible_default_ipv4.interface }}"
+    jump: MASQUERADE
+  notify: Save iptables
+
+- name: Permitir tráfego VPN entrada
+  iptables:
+    chain: INPUT
+    protocol: "{{ vpn_protocol }}"
+    destination_port: "{{ vpn_port }}"
+    jump: ACCEPT
+  notify: Save iptables
+
+- name: Permitir tráfego TUN
+  iptables:
+    chain: INPUT
+    in_interface: tun0
+    jump: ACCEPT
+  notify: Save iptables
+
+- name: Permitir forward de tráfego VPN
+  iptables:
+    chain: FORWARD
+    in_interface: tun0
+    jump: ACCEPT
+  notify: Save iptables
+
+- name: Permitir forward para VPN
+  iptables:
+    chain: FORWARD
+    out_interface: tun0
+    jump: ACCEPT
+  notify: Save iptables
+
+- name: Criar diretório de clientes
+  file:
+    path: /etc/openvpn/clients
+    state: directory
+    mode: "0700"
+
+- name: Copiar script de gerenciamento de usuários
+  template:
+    src: vpn-user.sh.j2
+    dest: /usr/local/bin/vpn-user
+    mode: "0755"
+
+- name: Habilitar e iniciar OpenVPN
+  systemd:
+    name: openvpn@server
+    enabled: yes
+    state: started

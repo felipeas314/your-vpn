@@ -1,0 +1,177 @@
+#!/bin/bash
+#
+# Script para gerenciamento de usuários VPN
+# Uso: vpn-user create|revoke|list <username>
+#
+
+set -e
+
+EASY_RSA_DIR="/etc/openvpn/easy-rsa"
+CLIENTS_DIR="/etc/openvpn/clients"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m' # No Color
+
+usage() {
+    echo "Uso: $0 {create|revoke|list} [username]"
+    echo ""
+    echo "Comandos:"
+    echo "  create <username>  - Cria um novo usuário VPN"
+    echo "  revoke <username>  - Revoga acesso de um usuário"
+    echo "  list               - Lista todos os usuários"
+    echo ""
+    exit 1
+}
+
+create_user() {
+    local username=$1
+
+    if [[ -z "$username" ]]; then
+        echo -e "${RED}Erro: Nome de usuário é obrigatório${NC}"
+        usage
+    fi
+
+    if [[ -f "$EASY_RSA_DIR/pki/issued/${username}.crt" ]]; then
+        echo -e "${YELLOW}Usuário '$username' já existe!${NC}"
+        echo -e "Arquivo de configuração: ${CLIENTS_DIR}/${username}.ovpn"
+        exit 1
+    fi
+
+    echo -e "${GREEN}Criando usuário: $username${NC}"
+
+    # Gerar certificado do cliente
+    cd "$EASY_RSA_DIR"
+    export EASYRSA_BATCH=1
+    ./easyrsa --batch gen-req "$username" nopass
+    ./easyrsa --batch sign-req client "$username"
+
+    # Criar arquivo .ovpn
+    local ovpn_file="${CLIENTS_DIR}/${username}.ovpn"
+
+    # Construir arquivo .ovpn diretamente (igual à config que funciona)
+    cat > "$ovpn_file" << EOF
+client
+proto {{ vpn_protocol }}
+explicit-exit-notify
+remote {{ vpn_server_ip }} {{ vpn_port }}
+dev tun
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+remote-cert-tls server
+auth SHA256
+auth-nocache
+cipher AES-128-GCM
+tls-client
+tls-version-min 1.2
+tls-cipher TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256
+ignore-unknown-option block-outside-dns
+setenv opt block-outside-dns
+verb 3
+<ca>
+$(cat /etc/openvpn/ca.crt)
+</ca>
+<cert>
+$(sed -n '/BEGIN CERTIFICATE/,/END CERTIFICATE/p' "$EASY_RSA_DIR/pki/issued/${username}.crt")
+</cert>
+<key>
+$(cat "$EASY_RSA_DIR/pki/private/${username}.key")
+</key>
+<tls-crypt>
+$(cat /etc/openvpn/ta.key)
+</tls-crypt>
+EOF
+
+    chmod 600 "$ovpn_file"
+
+    echo ""
+    echo -e "${GREEN}========================================${NC}"
+    echo -e "${GREEN}Usuário '$username' criado com sucesso!${NC}"
+    echo -e "${GREEN}========================================${NC}"
+    echo ""
+    echo -e "Arquivo de configuração: ${YELLOW}${ovpn_file}${NC}"
+    echo ""
+    echo "Para baixar o arquivo, use:"
+    echo -e "${YELLOW}scp ubuntu@{{ vpn_server_ip }}:${ovpn_file} ./${username}.ovpn${NC}"
+    echo ""
+}
+
+revoke_user() {
+    local username=$1
+
+    if [[ -z "$username" ]]; then
+        echo -e "${RED}Erro: Nome de usuário é obrigatório${NC}"
+        usage
+    fi
+
+    if [[ ! -f "$EASY_RSA_DIR/pki/issued/${username}.crt" ]]; then
+        echo -e "${RED}Usuário '$username' não encontrado!${NC}"
+        exit 1
+    fi
+
+    echo -e "${YELLOW}Revogando acesso do usuário: $username${NC}"
+
+    cd "$EASY_RSA_DIR"
+    export EASYRSA_BATCH=1
+    ./easyrsa --batch revoke "$username"
+    ./easyrsa --batch gen-crl
+
+    # Copiar CRL para diretório OpenVPN
+    cp "$EASY_RSA_DIR/pki/crl.pem" /etc/openvpn/crl.pem
+    chmod 644 /etc/openvpn/crl.pem
+
+    # Adicionar CRL à configuração se não existir
+    if ! grep -q "crl-verify" /etc/openvpn/server.conf; then
+        echo "crl-verify crl.pem" >> /etc/openvpn/server.conf
+        systemctl restart openvpn@server
+    fi
+
+    # Remover arquivo .ovpn
+    rm -f "${CLIENTS_DIR}/${username}.ovpn"
+
+    echo -e "${GREEN}Acesso do usuário '$username' revogado!${NC}"
+}
+
+list_users() {
+    echo -e "${GREEN}Usuários VPN:${NC}"
+    echo "----------------------------------------"
+
+    if [[ -d "$EASY_RSA_DIR/pki/issued" ]]; then
+        for cert in "$EASY_RSA_DIR/pki/issued"/*.crt; do
+            if [[ -f "$cert" ]]; then
+                local name=$(basename "$cert" .crt)
+                if [[ "$name" != "server" ]]; then
+                    local status="${GREEN}[ATIVO]${NC}"
+
+                    # Verificar se está revogado
+                    if [[ -f "$EASY_RSA_DIR/pki/revoked/certs_by_serial/"*"${name}"* ]] 2>/dev/null; then
+                        status="${RED}[REVOGADO]${NC}"
+                    fi
+
+                    echo -e "  - $name $status"
+                fi
+            fi
+        done
+    fi
+
+    echo "----------------------------------------"
+}
+
+# Main
+case "${1:-}" in
+    create)
+        create_user "$2"
+        ;;
+    revoke)
+        revoke_user "$2"
+        ;;
+    list)
+        list_users
+        ;;
+    *)
+        usage
+        ;;
+esac
